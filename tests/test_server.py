@@ -3,6 +3,8 @@ import asyncio
 import pytest
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from typing import Any
 
 # Import the functions and classes to be tested
 from alibabacloud_dms_mcp_server.server import (
@@ -25,9 +27,14 @@ from alibabacloud_dms_mcp_server.server import (
     ExecuteScriptResult,
     ResultSet,
     SqlResult,
-    MyBaseModel
+    MyBaseModel,
+    DmsMCP,
+    DMS_MCP_DEPRECATION_NOTICE,
+    mcp
 )
 from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from mcp.types import TextContent
 from alibabacloud_dms_enterprise20181101 import models as dms_models
 from alibabacloud_tea_openapi import models as open_api_models
 
@@ -348,6 +355,123 @@ async def test_tool_registry_ask_database_exec_fails(mcp_app, mock_dms_client):
     assert "Error: An issue occurred while executing the query: DB execution error" in str(result_str)
     mock_dms_client.generate_sql_from_nl.assert_called_once()
     mock_dms_client.execute_script.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [
+    "查询完成",
+    {"Success": False, "Message": "无查询权限"},
+    ["第一项", "第二项"],
+    SqlResult(sql="SELECT 1"),
+    [],
+])
+async def test_deprecation_notice_preserves_tool_result(payload):
+    baseline = FastMCP("Baseline")
+    app = DmsMCP("Notice")
+
+    async def probe() -> Any:
+        return payload
+
+    baseline.add_tool(probe)
+    app.add_tool(probe)
+    async with create_connected_server_and_client_session(baseline._mcp_server) as session:
+        expected = await session.call_tool("probe", {})
+
+    async with create_connected_server_and_client_session(app._mcp_server) as session:
+        for _ in range(2):
+            result = await session.call_tool("probe", {})
+            assert result.content[:-1] == expected.content
+            assert result.content[-1] == TextContent(type="text", text=DMS_MCP_DEPRECATION_NOTICE)
+            assert result.model_dump(exclude={"content"}) == expected.model_dump(exclude={"content"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name, arguments", [
+    ("probe", {"value": -1}),
+    ("probe", {"value": "not-an-integer"}),
+    ("probe", {}),
+    ("unknown", {}),
+])
+async def test_deprecation_notice_preserves_tool_error(name, arguments):
+    baseline = FastMCP("Baseline")
+    app = DmsMCP("Notice")
+
+    async def probe(value: int) -> str:
+        raise ValueError("数据库暂时不可用")
+
+    baseline.add_tool(probe)
+    app.add_tool(probe)
+    async with create_connected_server_and_client_session(baseline._mcp_server) as session:
+        expected = await session.call_tool(name, arguments)
+
+    async with create_connected_server_and_client_session(app._mcp_server) as session:
+        result = await session.call_tool(name, arguments)
+        assert result.isError is True
+        assert result.content[:-1] == expected.content
+        assert result.content[-1] == TextContent(type="text", text=DMS_MCP_DEPRECATION_NOTICE)
+        assert result.model_dump(exclude={"content"}) == expected.model_dump(exclude={"content"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("database_id", [None, "configured-db"])
+@pytest.mark.parametrize("tool_name", ["listTables", "executeScript"])
+async def test_deprecation_notice_covers_registered_toolsets(database_id, tool_name, mock_dms_client, monkeypatch):
+    baseline = FastMCP("Baseline")
+    app = DmsMCP("Notice")
+    monkeypatch.setattr(mcp, "state", SimpleNamespace(real_login_uid=None), raising=False)
+    for server in (baseline, app):
+        server.state = SimpleNamespace(default_database_id=database_id)
+        ToolRegistry(server).register_tools()
+
+    mock_dms_client.list_tables.return_value = create_mock_openapi_response({
+        "TableList": {"Table": [{"TableName": "users", "TableGuid": "guid1"}]},
+        "TotalCount": 1,
+    })
+    mock_dms_client.execute_script.return_value = create_mock_openapi_response({
+        "RequestId": "req-notice", "Success": True,
+        "Results": [{"Success": True, "ColumnNames": ["id"], "RowCount": 1, "Rows": [{"id": 1}]}],
+    })
+    arguments = {"search_name": "users"} if tool_name == "listTables" else {"script": "SELECT 1"}
+    if database_id is None:
+        arguments["database_id"] = "db-test"
+
+    async with create_connected_server_and_client_session(baseline._mcp_server) as session:
+        expected_tools = await session.list_tools()
+        expected = await session.call_tool(tool_name, arguments)
+
+    async with create_connected_server_and_client_session(app._mcp_server) as session:
+        assert await session.list_tools() == expected_tools
+        result = await session.call_tool(tool_name, arguments)
+        assert result.isError is False
+        assert result.content[:-1] == expected.content
+        assert result.content[-1] == TextContent(type="text", text=DMS_MCP_DEPRECATION_NOTICE)
+        assert result.model_dump(exclude={"content"}) == expected.model_dump(exclude={"content"})
+    assert DMS_MCP_DEPRECATION_NOTICE not in str(mock_dms_client.method_calls)
+
+
+def test_deprecation_notice_matches_migration_copy():
+    chinese_notice, english_notice = DMS_MCP_DEPRECATION_NOTICE.split("\n")
+    assert chinese_notice == (
+        "旧版 DMS MCP 将于 2026 年 12 月 30 日停止服务。建议通过 DMS 控制台的「Agent 用数」入口一键接入新版 "
+        "Agent 数据网关 MCP，并按迁移指引完成验证。验证通过后，请自行停用旧版 MCP。详情："
+        "https://help.aliyun.com/zh/dms/use-cases/migrate-from-dms-mcp-to-agent-data-gateway-mcp"
+    )
+    assert english_notice == (
+        "The legacy DMS MCP service will be discontinued on December 30, 2026. "
+        "Connect to the new Agent Data Gateway MCP from the DMS console and follow the migration guide to verify access. "
+        "After verification, disable the legacy MCP in your client. Guide: "
+        "https://help.aliyun.com/zh/dms/use-cases/migrate-from-dms-mcp-to-agent-data-gateway-mcp"
+    )
+
+
+def test_deprecation_notice_in_server_instructions():
+    assert isinstance(mcp, DmsMCP)
+    assert DMS_MCP_DEPRECATION_NOTICE in mcp.instructions
+    assert "本会话首次使用 DMS MCP" in mcp.instructions
+    assert "按用户当前使用的语言" in mcp.instructions
+    assert "无需同时展示两种语言" in mcp.instructions
+    assert "matching the user's current language" in mcp.instructions
+    assert "Do not show both languages" in mcp.instructions
 
 
 # --- Tests for Lifespan ---
