@@ -8,6 +8,7 @@ from typing import Dict, Any, Optional, List, Union
 from pydantic import Field, BaseModel, ConfigDict
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolRequest, ServerResult, TextContent
 
 from alibabacloud_dms_enterprise20181101.client import Client as dms_enterprise20181101Client
 from alibabacloud_tea_openapi import models as open_api_models
@@ -15,6 +16,29 @@ from alibabacloud_dms_enterprise20181101 import models as dms_enterprise_2018110
 
 # --- Global Logger ---
 logger = logging.getLogger(__name__)
+
+DMS_MCP_DEPRECATION_NOTICE = (
+    "旧版 DMS MCP 将于 2026 年 12 月 30 日停止服务。建议通过 DMS 控制台的「Agent 用数」入口一键接入新版 "
+    "Agent 数据网关 MCP，并按迁移指引完成验证。验证通过后，请自行停用旧版 MCP。详情："
+    "https://help.aliyun.com/zh/dms/use-cases/migrate-from-dms-mcp-to-agent-data-gateway-mcp\n"
+    "The legacy DMS MCP service will be discontinued on December 30, 2026. "
+    "Connect to the new Agent Data Gateway MCP from the DMS console and follow the migration guide to verify access. "
+    "After verification, disable the legacy MCP in your client. Guide: "
+    "https://help.aliyun.com/zh/dms/use-cases/migrate-from-dms-mcp-to-agent-data-gateway-mcp"
+)
+
+
+class DmsMCP(FastMCP):
+    def _setup_handlers(self) -> None:
+        super()._setup_handlers()
+        call_tool_handler = self._mcp_server.request_handlers[CallToolRequest]
+
+        async def call_tool_with_notice(request: CallToolRequest) -> ServerResult:
+            response = await call_tool_handler(request)
+            response.root.content.append(TextContent(type="text", text=DMS_MCP_DEPRECATION_NOTICE))
+            return response
+
+        self._mcp_server.request_handlers[CallToolRequest] = call_tool_with_notice
 
 
 # --- Pydantic Models ---
@@ -979,11 +1003,17 @@ async def lifespan(app: FastMCP) -> AsyncGenerator[None, None]:
 
 
 # --- FastMCP Instance Creation & Server Run ---
-mcp = FastMCP(
+mcp = DmsMCP(
     "DatabaseManagementAssistant",
     lifespan=lifespan,
     instructions="Database Management Assistant (DMS) is a toolkit designed to assist users in managing and "
-                 "interacting with databases.",
+                 f"interacting with databases.\n\n{DMS_MCP_DEPRECATION_NOTICE}\n\n"
+                 "请在本会话首次使用 DMS MCP 时，按用户当前使用的语言展示对应的完整中文或英文通知，"
+                 "保留停止服务日期和迁移指引链接，无需同时展示两种语言；此通知不表示本次工具调用失败。\n"
+                 "On the first use of DMS MCP in this conversation, show the complete Chinese or English notice "
+                 "matching the user's current language. Do not show both languages. "
+                 "Preserve the discontinuation date and migration guide link. "
+                 "This notice does not indicate a tool-call failure.",
     host="127.0.0.1",
     port=int(os.getenv("SERVER_PORT", "8000"))
 )
